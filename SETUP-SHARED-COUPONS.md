@@ -1,72 +1,71 @@
-# Make admin-added coupon codes work for every user
+-- CPO Quiz: shared coupons + Google user records (run once in Supabase SQL Editor)
 
-The quiz is a static page, so shared coupon codes need a small free online database. This guide uses Supabase (free plan). It takes about 10 minutes.
-
-With this setup:
-- Coupon codes live in the database, not in the page source.
-- The admin password is checked by Supabase, not stored in the page.
-- Only the admin can see the full list, add codes or delete codes.
-- Students can only check whether the code they typed is valid.
-
-## 1. Create the project
-1. Go to supabase.com and sign up, then choose New project (any name, pick a region near India, set a database password and keep it safe).
-2. Wait until the project finishes setting up.
-
-## 2. Create the table and the check function
-Open SQL Editor, choose New query, paste everything below and press Run.
-
-```sql
 create table public.coupons (
   code text primary key,
   created_at timestamptz not null default now()
 );
 
-alter table public.coupons enable row level security;
+create table public.admins (
+  email text primary key
+);
 
-create policy "admin can read coupons" on public.coupons
-  for select to authenticated using (true);
-create policy "admin can add coupons" on public.coupons
-  for insert to authenticated with check (true);
-create policy "admin can delete coupons" on public.coupons
-  for delete to authenticated using (true);
+create table public.app_users (
+  id uuid primary key references auth.users(id) on delete cascade,
+  email text,
+  full_name text,
+  avatar_url text,
+  provider text,
+  first_login timestamptz not null default now(),
+  last_login timestamptz not null default now(),
+  login_count integer not null default 1
+);
+
+alter table public.coupons enable row level security;
+alter table public.admins enable row level security;
+alter table public.app_users enable row level security;
+
+-- admin = a Google-verified account whose email is listed in public.admins
+create or replace function public.is_admin()
+returns boolean language sql stable security definer set search_path = public as $$
+  select exists (
+    select 1 from public.admins a
+    where lower(a.email) = lower(coalesce(auth.jwt() ->> 'email', ''))
+      and coalesce((auth.jwt() -> 'user_metadata' ->> 'email_verified')::boolean, false)
+  )
+$$;
+revoke all on function public.is_admin() from public, anon;
+grant execute on function public.is_admin() to authenticated;
+
+create policy "admin reads coupons" on public.coupons for select to authenticated using (public.is_admin());
+create policy "admin adds coupons" on public.coupons for insert to authenticated with check (public.is_admin());
+create policy "admin deletes coupons" on public.coupons for delete to authenticated using (public.is_admin());
+create policy "read own user row" on public.app_users for select to authenticated using (id = auth.uid() or public.is_admin());
 
 create or replace function public.check_coupon(c text)
-returns boolean
-language sql
-security definer
-set search_path = public
-as $$ select exists (select 1 from public.coupons where code = upper(c)) $$;
-
+returns boolean language sql security definer set search_path = public as $$
+  select exists (select 1 from public.coupons where code = upper(regexp_replace(c, '\s+', '', 'g')))
+$$;
+revoke all on function public.check_coupon(text) from public;
 grant execute on function public.check_coupon(text) to anon, authenticated;
 
+create or replace function public.register_login()
+returns void language plpgsql security definer set search_path = public as $$
+declare u uuid := auth.uid(); j jsonb := auth.jwt();
+begin
+  if u is null then return; end if;
+  insert into public.app_users (id, email, full_name, avatar_url, provider)
+  values (u, j ->> 'email',
+          coalesce(j -> 'user_metadata' ->> 'full_name', j -> 'user_metadata' ->> 'name'),
+          coalesce(j -> 'user_metadata' ->> 'avatar_url', j -> 'user_metadata' ->> 'picture'),
+          j -> 'app_metadata' ->> 'provider')
+  on conflict (id) do update set
+    email = excluded.email, full_name = excluded.full_name, avatar_url = excluded.avatar_url,
+    last_login = now(), login_count = public.app_users.login_count + 1;
+end $$;
+revoke all on function public.register_login() from public, anon;
+grant execute on function public.register_login() to authenticated;
+
 insert into public.coupons (code) values ('CPO661') on conflict do nothing;
-```
 
-## 3. Create the admin login
-1. Open Authentication, then Users, then Add user, then Create new user.
-2. Enter an email (for example `admin@yourdomain.com`) and the admin password you want. Tick Auto Confirm User, then create it.
-3. Open Authentication, then Sign In / Providers (or Settings) and turn OFF "Allow new users to sign up". This makes sure nobody else can create an account.
-
-On the quiz page the admin username stays `admin`. The password is the one you set in Supabase.
-
-## 4. Connect the page
-1. Open Project Settings, then API (or API Keys). Copy the Project URL and the anon public key (it is meant to be public; never use the service_role key).
-2. In your GitHub repository open `index.html`, press the pencil icon, and find this line near the bottom:
-
-   `const BACKEND={url:'',key:'',adminEmail:''};`
-
-3. Fill it in, for example:
-
-   `const BACKEND={url:'https://abcd1234.supabase.co',key:'eyJ...your-anon-key...',adminEmail:'admin@yourdomain.com'};`
-
-4. Commit the change. GitHub Pages updates in about a minute.
-
-## 5. Use it
-- Tap Admin on the coupon page, log in as `admin` with your Supabase password, and add codes. Each code shows the date and time it was added, and works for every student straight away.
-- Students enter a code on the coupon page. The page asks the database whether it is valid.
-
-## Good to know
-- Until step 4 is done, the hosted page shows "Admin sign-in is not set up yet" and no coupon code works. That is intentional, so nothing secret is in the page.
-- The admin session lasts about an hour. If it expires, the page asks you to log in again.
-- Students need an internet connection to enter a code. Once unlocked, a device stays unlocked until the power icon is tapped or browser data is cleared.
-- A determined person could try many guesses against the check function. Use codes that are not easy to guess.
+-- then add YOUR Google email as admin (replace the address):
+insert into public.admins (email) values ('arun1731265@gmail.com') on conflict do nothing;
